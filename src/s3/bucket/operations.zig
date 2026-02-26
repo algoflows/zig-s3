@@ -36,12 +36,11 @@ pub fn createBucket(self: *S3Client, bucket_name: []const u8) !void {
     defer self.allocator.free(uri_str);
     std.debug.print("Constructed URI: {s}\n", .{uri_str});
 
-    var req = try self.request(.PUT, try Uri.parse(uri_str), null);
-    defer req.deinit();
+    const res = try self.request(.PUT, try Uri.parse(uri_str), .{ .body = "" });
     std.debug.print("Sent PUT request to create bucket\n", .{});
 
-    if (req.response.status != .ok and req.response.status != .created) {
-        switch (req.response.status) {
+    if (res.status != .ok and res.status != .created) {
+        switch (res.status) {
             .conflict => {
                 std.debug.print("Bucket already exists: {s}\n", .{bucket_name});
                 return S3Error.BucketAlreadyExists;
@@ -59,7 +58,7 @@ pub fn createBucket(self: *S3Client, bucket_name: []const u8) !void {
                 return S3Error.ServiceUnavailable;
             },
             else => {
-                std.debug.print("Failed to create bucket: {s}, status: {}\n", .{ bucket_name, req.response.status });
+                std.debug.print("Failed to create bucket: {s}, status: {}\n", .{ bucket_name, res.status });
                 return S3Error.InvalidResponse;
             },
         }
@@ -89,10 +88,8 @@ pub fn deleteBucket(self: *S3Client, bucket_name: []const u8) !void {
     const uri_str = try fmt.allocPrint(self.allocator, "{s}/{s}", .{ endpoint, bucket_name });
     defer self.allocator.free(uri_str);
 
-    var req = try self.request(.DELETE, try Uri.parse(uri_str), null);
-    defer req.deinit();
-
-    if (req.response.status != .no_content) {
+    const res = try self.request(.DELETE, try Uri.parse(uri_str), .{});
+    if (res.status != .no_content) {
         return S3Error.InvalidResponse;
     }
 }
@@ -129,41 +126,40 @@ pub fn listBuckets(self: *S3Client) ![]BucketInfo {
         try fmt.allocPrint(self.allocator, "https://s3.{s}.amazonaws.com", .{self.config.region});
     defer if (self.config.endpoint == null) self.allocator.free(endpoint);
 
-    log.debug("Requesting list of buckets from endpoint: {s}", .{endpoint});
-    var req = try self.request(.GET, try Uri.parse(endpoint), null);
-    defer req.deinit();
+    var response_writer = std.Io.Writer.Allocating.init(self.allocator);
+    defer response_writer.deinit();
 
-    switch (req.response.status) {
+    log.debug("Requesting list of buckets from endpoint: {s}", .{endpoint});
+    const res = try self.request(.GET, try Uri.parse(endpoint), .{ .response = .{ .body = &response_writer.writer } });
+    switch (res.status) {
         .ok => {},
         .unauthorized, .forbidden => {
-            log.err("Authentication failed: {}", .{req.response.status});
+            log.err("Authentication failed: {}", .{res.status});
             return S3Error.InvalidCredentials;
         },
         .bad_request => {
-            log.err("Bad request: {}", .{req.response.status});
+            log.err("Bad request: {}", .{res.status});
             return S3Error.InvalidResponse;
         },
         else => {
-            log.err("Unexpected response status: {}", .{req.response.status});
+            log.err("Unexpected response status: {}", .{res.status});
             return S3Error.InvalidResponse;
         },
     }
 
     log.debug("Reading response body", .{});
-    const max_size = 1024 * 1024; // 1MB max response size
-    const body = try req.reader().readAllAlloc(self.allocator, max_size);
-    defer self.allocator.free(body);
+    const body = response_writer.written();
 
     log.debug("Raw response: {s}", .{body});
 
     log.debug("Parsing XML response", .{});
-    var buckets = std.ArrayList(BucketInfo).init(self.allocator);
+    var buckets: std.ArrayList(BucketInfo) = .empty;
     errdefer {
         for (buckets.items) |bucket| {
             self.allocator.free(bucket.name);
             self.allocator.free(bucket.creation_date);
         }
-        buckets.deinit();
+        buckets.deinit(self.allocator);
     }
 
     var it = std.mem.splitSequence(u8, body, "<Bucket>");
@@ -182,14 +178,157 @@ pub fn listBuckets(self: *S3Client) ![]BucketInfo {
         const date = try self.allocator.dupe(u8, bucket_xml[date_start + 14 .. date_end]);
         log.debug("Bucket creation date: {s}", .{date});
 
-        try buckets.append(.{
+        try buckets.append(self.allocator, .{
             .name = name,
             .creation_date = date,
         });
     }
 
     log.info("Found {} buckets total", .{buckets.items.len});
-    return buckets.toOwnedSlice();
+    return buckets.toOwnedSlice(self.allocator);
+}
+
+/// Object information returned by listObjects
+pub const ObjectInfo = struct {
+    /// Key (path) of the object
+    key: []const u8,
+    /// Size of the object in bytes
+    size: u64,
+    /// Last modified timestamp as ISO-8601 string
+    last_modified: []const u8,
+    /// ETag of the object (usually MD5 of content)
+    etag: []const u8,
+
+    pub fn deinit(self: *ObjectInfo, alloc: Allocator) void {
+        alloc.free(self.key);
+        alloc.free(self.last_modified);
+        alloc.free(self.etag);
+    }
+};
+
+/// Options for listing objects
+pub const ListObjectsOptions = struct {
+    /// Filter objects by prefix
+    prefix: ?[]const u8 = null,
+    /// Maximum number of objects to return (1-1000)
+    max_keys: ?u32 = null,
+    /// Start listing from this key (for pagination)
+    start_after: ?[]const u8 = null,
+};
+
+/// List objects in a bucket.
+///
+/// This implements the S3 ListObjectsV2 API.
+/// Results are sorted by key in lexicographical order.
+///
+/// Parameters:
+///   - self: Pointer to initialized S3Client
+///   - bucket_name: Name of the bucket to list
+///   - options: Optional listing parameters (prefix, pagination)
+///
+/// Returns: Slice of ObjectInfo structs. Caller owns the memory.
+///
+/// Errors:
+///   - BucketNotFound: If the bucket doesn't exist
+///   - InvalidResponse: If listing fails or response is malformed
+///   - ConnectionFailed: Network or connection issues
+///   - OutOfMemory: Memory allocation failure
+pub fn listObjects(
+    self: *S3Client,
+    bucket_name: []const u8,
+    options: ListObjectsOptions,
+) ![]ObjectInfo {
+    const endpoint = if (self.config.endpoint) |ep| ep else try fmt.allocPrint(self.allocator, "https://s3.{s}.amazonaws.com", .{self.config.region});
+    defer if (self.config.endpoint == null) self.allocator.free(endpoint);
+
+    // Build query string
+    var query: std.ArrayList(u8) = .empty;
+    defer query.deinit(self.allocator);
+
+    try query.appendSlice(self.allocator, "list-type=2"); // Use ListObjectsV2
+
+    if (options.prefix) |prefix| {
+        try query.appendSlice(self.allocator, "&prefix=");
+        try query.appendSlice(self.allocator, prefix);
+    }
+
+    if (options.max_keys) |max_keys| {
+        try query.appendSlice(self.allocator, "&max-keys=");
+        try query.print(self.allocator, "{d}", .{max_keys});
+    }
+
+    if (options.start_after) |start_after| {
+        try query.appendSlice(self.allocator, "&start-after=");
+        try query.appendSlice(self.allocator, start_after);
+    }
+
+    const uri_str = try fmt.allocPrint(self.allocator, "{s}/{s}?{s}", .{
+        endpoint,
+        bucket_name,
+        query.items,
+    });
+    defer self.allocator.free(uri_str);
+
+    var response_writer = std.Io.Writer.Allocating.init(self.allocator);
+    defer response_writer.deinit();
+
+    const res = try self.request(.GET, try Uri.parse(uri_str), .{ .response = .{ .body = &response_writer.writer } });
+    if (res.status == .not_found) {
+        return S3Error.BucketNotFound;
+    }
+    if (res.status != .ok) {
+        return S3Error.InvalidResponse;
+    }
+
+    // Read response body
+    const body = response_writer.written();
+
+    // Parse XML response
+    var objects: std.ArrayList(ObjectInfo) = .empty;
+    errdefer {
+        for (objects.items) |*object| {
+            object.deinit(self.allocator);
+        }
+        objects.deinit(self.allocator);
+    }
+
+    // Simple XML parsing - look for <Contents> elements
+    var it = std.mem.splitSequence(u8, body, "<Contents>");
+    _ = it.first(); // Skip first part before any <Contents>
+
+    while (it.next()) |object_xml| {
+        // Extract key
+        const key_start = std.mem.indexOf(u8, object_xml, "<Key>") orelse continue;
+        const key_end = std.mem.indexOf(u8, object_xml, "</Key>") orelse continue;
+        const key = try self.allocator.dupe(u8, object_xml[key_start + 5 .. key_end]);
+        errdefer self.allocator.free(key);
+
+        // Extract size
+        const size_start = std.mem.indexOf(u8, object_xml, "<Size>") orelse continue;
+        const size_end = std.mem.indexOf(u8, object_xml, "</Size>") orelse continue;
+        const size = try std.fmt.parseInt(u64, object_xml[size_start + 6 .. size_end], 10);
+
+        // Extract last modified
+        const lm_start = std.mem.indexOf(u8, object_xml, "<LastModified>") orelse continue;
+        const lm_end = std.mem.indexOf(u8, object_xml, "</LastModified>") orelse continue;
+        const last_modified = try self.allocator.dupe(u8, object_xml[lm_start + 13 .. lm_end]);
+        errdefer self.allocator.free(last_modified);
+
+        // Extract ETag
+        const etag_start = std.mem.indexOf(u8, object_xml, "<ETag>") orelse continue;
+        const etag_end = std.mem.indexOf(u8, object_xml, "</ETag>") orelse continue;
+        const etag = try self.allocator.dupe(u8, object_xml[etag_start + 6 .. etag_end]);
+        errdefer self.allocator.free(etag);
+
+        try objects.append(self.allocator, .{
+            .key = key,
+            .size = size,
+            .last_modified = last_modified,
+            .etag = etag,
+        });
+    }
+
+    return objects.toOwnedSlice(self.allocator);
 }
 
 test "bucket operations" {
@@ -197,9 +336,9 @@ test "bucket operations" {
 
     // Initialize test client with dummy credentials
     const config = client_impl.S3Config{
-        .access_key_id = "test-key",
-        .secret_access_key = "test-secret",
-        .region = "us-east-1",
+        .access_key_id = "minioadmin",
+        .secret_access_key = "minioadmin",
+        .endpoint = "http://localhost:9000",
     };
 
     var test_client = try S3Client.init(allocator, config);
@@ -214,9 +353,9 @@ test "bucket operations error handling" {
     const allocator = std.testing.allocator;
 
     const config = client_impl.S3Config{
-        .access_key_id = "test-key",
-        .secret_access_key = "test-secret",
-        .region = "us-east-1",
+        .access_key_id = "minioadmin",
+        .secret_access_key = "minioadmin",
+        .endpoint = "http://localhost:9000",
     };
 
     var test_client = try S3Client.init(allocator, config);
@@ -240,9 +379,8 @@ test "bucket operations with custom endpoint" {
     const allocator = std.testing.allocator;
 
     const config = client_impl.S3Config{
-        .access_key_id = "test-key",
-        .secret_access_key = "test-secret",
-        .region = "us-east-1",
+        .access_key_id = "minioadmin",
+        .secret_access_key = "minioadmin",
         .endpoint = "http://localhost:9000",
     };
 
@@ -259,9 +397,9 @@ test "bucket name validation" {
     const allocator = std.testing.allocator;
 
     const config = client_impl.S3Config{
-        .access_key_id = "test-key",
-        .secret_access_key = "test-secret",
-        .region = "us-east-1",
+        .access_key_id = "minioadmin",
+        .secret_access_key = "minioadmin",
+        .endpoint = "http://localhost:9000",
     };
 
     var test_client = try S3Client.init(allocator, config);
@@ -303,9 +441,9 @@ test "list buckets" {
     const allocator = std.testing.allocator;
 
     const config = client_impl.S3Config{
-        .access_key_id = "test-key",
-        .secret_access_key = "test-secret",
-        .region = "us-east-1",
+        .access_key_id = "minioadmin",
+        .secret_access_key = "minioadmin",
+        .endpoint = "http://localhost:9000",
     };
 
     var test_client = try S3Client.init(allocator, config);
@@ -345,9 +483,8 @@ test "list buckets with custom endpoint" {
     const allocator = std.testing.allocator;
 
     const config = client_impl.S3Config{
-        .access_key_id = "test-key",
-        .secret_access_key = "test-secret",
-        .region = "us-east-1",
+        .access_key_id = "minioadmin",
+        .secret_access_key = "minioadmin",
         .endpoint = "http://localhost:9000",
     };
 
@@ -375,9 +512,9 @@ test "list buckets error handling" {
     const allocator = std.testing.allocator;
 
     const config = client_impl.S3Config{
-        .access_key_id = "invalid-key",
-        .secret_access_key = "invalid-secret",
-        .region = "us-east-1",
+        .access_key_id = "minioadmin",
+        .secret_access_key = "minioadmin",
+        .endpoint = "http://localhost:9000",
     };
 
     var test_client = try S3Client.init(allocator, config);
@@ -394,9 +531,9 @@ test "bucket lifecycle with validation" {
     const allocator = std.testing.allocator;
 
     const config = client_impl.S3Config{
-        .access_key_id = "test-key",
-        .secret_access_key = "test-secret",
-        .region = "us-east-1",
+        .access_key_id = "minioadmin",
+        .secret_access_key = "minioadmin",
+        .endpoint = "http://localhost:9000",
     };
 
     var test_client = try S3Client.init(allocator, config);
@@ -458,9 +595,9 @@ test "bucket operations with special characters" {
     const allocator = std.testing.allocator;
 
     const config = client_impl.S3Config{
-        .access_key_id = "test-key",
-        .secret_access_key = "test-secret",
-        .region = "us-east-1",
+        .access_key_id = "minioadmin",
+        .secret_access_key = "minioadmin",
+        .endpoint = "http://localhost:9000",
     };
 
     var test_client = try S3Client.init(allocator, config);
@@ -526,9 +663,9 @@ test "bucket operations concurrency" {
     const allocator = std.testing.allocator;
 
     const config = client_impl.S3Config{
-        .access_key_id = "test-key",
-        .secret_access_key = "test-secret",
-        .region = "us-east-1",
+        .access_key_id = "minioadmin",
+        .secret_access_key = "minioadmin",
+        .endpoint = "http://localhost:9000",
     };
 
     var test_client = try S3Client.init(allocator, config);
@@ -580,9 +717,9 @@ test "bucket operations error cases" {
     const allocator = std.testing.allocator;
 
     const config = client_impl.S3Config{
-        .access_key_id = "test-key",
-        .secret_access_key = "test-secret",
-        .region = "us-east-1",
+        .access_key_id = "minioadmin",
+        .secret_access_key = "minioadmin",
+        .endpoint = "http://localhost:9000",
     };
 
     var test_client = try S3Client.init(allocator, config);
@@ -621,9 +758,9 @@ test "bucket operations with empty strings" {
     const allocator = std.testing.allocator;
 
     const config = client_impl.S3Config{
-        .access_key_id = "test-key",
-        .secret_access_key = "test-secret",
-        .region = "us-east-1",
+        .access_key_id = "minioadmin",
+        .secret_access_key = "minioadmin",
+        .endpoint = "http://localhost:9000",
     };
 
     var test_client = try S3Client.init(allocator, config);
@@ -654,8 +791,9 @@ test "bucket operations region handling" {
 
     for (regions) |region| {
         const config = client_impl.S3Config{
-            .access_key_id = "test-key",
-            .secret_access_key = "test-secret",
+            .access_key_id = "minioadmin",
+            .secret_access_key = "minioadmin",
+            .endpoint = "http://localhost:9000",
             .region = region,
         };
 

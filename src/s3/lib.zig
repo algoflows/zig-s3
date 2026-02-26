@@ -12,7 +12,6 @@
 //! var client = try S3Client.init(allocator, .{
 //!     .access_key_id = "your-key",
 //!     .secret_access_key = "your-secret",
-//!     .region = "us-east-1",
 //! });
 //! defer client.deinit();
 //!
@@ -24,6 +23,9 @@ const std = @import("std");
 const client = @import("client/implementation.zig");
 const bucket_ops = @import("bucket/operations.zig");
 const object_ops = @import("object/operations.zig");
+
+pub const PostPolicy = @import("post_policy.zig");
+pub const GetPolicy = @import("get_policy.zig");
 
 /// Possible errors that can occur during S3 operations.
 /// These errors cover both AWS-specific issues and general HTTP/network problems.
@@ -61,10 +63,13 @@ pub const S3Config = client.S3Config;
 pub const BucketInfo = bucket_ops.BucketInfo;
 
 /// Information about an object in S3
-pub const ObjectInfo = object_ops.ObjectInfo;
+pub const ObjectInfo = bucket_ops.ObjectInfo;
 
 /// Options for listing objects in a bucket
-pub const ListObjectsOptions = object_ops.ListObjectsOptions;
+pub const ListObjectsOptions = bucket_ops.ListObjectsOptions;
+
+/// Metadata about an object in S3
+pub const ObjectMetadata = object_ops.ObjectMetadata;
 
 /// Helper struct for uploading different types of content to S3
 pub const ObjectUploader = object_ops.ObjectUploader;
@@ -124,24 +129,6 @@ pub const S3Client = struct {
         return bucket_ops.listBuckets(self.inner);
     }
 
-    /// Upload an object to S3.
-    /// See object/operations.zig for details.
-    pub fn putObject(self: *S3Client, bucket_name: []const u8, key: []const u8, data: []const u8) !void {
-        return object_ops.putObject(self.inner, bucket_name, key, data);
-    }
-
-    /// Download an object from S3.
-    /// See object/operations.zig for details.
-    pub fn getObject(self: *S3Client, bucket_name: []const u8, key: []const u8) ![]const u8 {
-        return object_ops.getObject(self.inner, bucket_name, key);
-    }
-
-    /// Delete an object from S3.
-    /// See object/operations.zig for details.
-    pub fn deleteObject(self: *S3Client, bucket_name: []const u8, key: []const u8) !void {
-        return object_ops.deleteObject(self.inner, bucket_name, key);
-    }
-
     /// List objects in a bucket with optional filtering and pagination.
     /// Memory for the returned slice and its contents must be freed by the caller.
     ///
@@ -157,7 +144,31 @@ pub const S3Client = struct {
     ///     ConnectionFailed: Network or connection issues
     ///     OutOfMemory: Memory allocation failure
     pub fn listObjects(self: *S3Client, bucket_name: []const u8, options: ListObjectsOptions) ![]ObjectInfo {
-        return object_ops.listObjects(self.inner, bucket_name, options);
+        return bucket_ops.listObjects(self.inner, bucket_name, options);
+    }
+
+    /// Upload an object to S3.
+    /// See object/operations.zig for details.
+    pub fn putObject(self: *S3Client, bucket_name: []const u8, key: []const u8, data: []const u8) !void {
+        return object_ops.putObject(self.inner, bucket_name, key, data);
+    }
+
+    /// Retrieves metadata for an object from S3.
+    /// See object/operations.zig for details.
+    pub fn headObject(self: *S3Client, bucket_name: []const u8, key: []const u8) !ObjectMetadata {
+        return object_ops.headObject(self.inner, bucket_name, key);
+    }
+
+    /// Download an object from S3.
+    /// See object/operations.zig for details.
+    pub fn getObject(self: *S3Client, bucket_name: []const u8, key: []const u8) ![]const u8 {
+        return object_ops.getObject(self.inner, bucket_name, key);
+    }
+
+    /// Delete an object from S3.
+    /// See object/operations.zig for details.
+    pub fn deleteObject(self: *S3Client, bucket_name: []const u8, key: []const u8) !void {
+        return object_ops.deleteObject(self.inner, bucket_name, key);
     }
 
     /// Create an object uploader helper for this client
@@ -165,3 +176,8 @@ pub const S3Client = struct {
         return ObjectUploader.init(self.inner);
     }
 };
+
+test {
+    // Run all tests in the S3 module
+    @import("std").testing.refAllDecls(@This());
+}

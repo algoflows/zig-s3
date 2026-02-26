@@ -32,7 +32,6 @@ fn loadEnvVars() !s3.S3Config {
     return s3.S3Config{
         .access_key_id = access_key.?,
         .secret_access_key = secret_key.?,
-        .region = "us-west-1",
         .endpoint = endpoint.?,
     };
 }
@@ -139,6 +138,40 @@ test "create simple bucket" {
     std.debug.print("Deleting bucket '{s}'...\n", .{bucket_name});
     try client.deleteBucket(bucket_name);
     std.debug.print("Bucket '{s}' deleted successfully\n", .{bucket_name});
+}
+
+test "post policy" {
+    std.debug.print("\n=== Starting Presigned POST Policy test ===\n", .{});
+
+    const config: s3.S3Config = .{
+        .access_key_id = "minioadmin",
+        .secret_access_key = "minioadmin",
+        .endpoint = "http://localhost:9000",
+    };
+    const bucket_name = "integration-test-bucket-123";
+
+    var policy = s3.PostPolicy.expires_in(allocator, 60);
+    defer policy.deinit();
+    try policy.setBucket(bucket_name);
+    try policy.setKey("my-key");
+    try policy.setContentType("image/jpeg");
+    try policy.setContentLengthRange(1, 8 * 1024 * 1024); // 8MB max
+    try policy.add(.{ .variable = .{ .@"x-amz-checksum-algorithm" = .SHA256 }, .match = .{ .exact = "base64 hash" } });
+
+    var presigned = try policy.presign(&config, .{});
+    defer presigned.deinit();
+
+    const policy_base64 = presigned.form_data.get("policy").?;
+    const buffer_size = try std.base64.standard.Decoder.calcSizeForSlice(policy_base64);
+    const decoded_policy = try testing.allocator.alloc(u8, buffer_size);
+    defer testing.allocator.free(decoded_policy);
+    try std.base64.standard.Decoder.decode(decoded_policy, policy_base64);
+
+    // Try to parse decoded policy as JSON
+    const result = try std.json.parseFromSlice(std.json.Value, testing.allocator, decoded_policy, .{});
+    defer result.deinit();
+
+    try testing.expectEqualStrings(presigned.post_url, "http://localhost:9000/integration-test-bucket-123/my-key");
 }
 
 // test "upload simple file to test-bucket" {
